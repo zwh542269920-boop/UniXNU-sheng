@@ -19,8 +19,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -y && sudo apt-get install -y mtools build-essential
           git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git /tmp/edk2
-          git -C /tmp/edk2 sparse-checkout set BaseTools/Source/C
-          make -C /tmp/edk2/BaseTools/Source/C -j"$(nproc)" TianoCompress || make -C /tmp/edk2/BaseTools/Source/C -j"$(nproc)"
+          git -C /tmp/edk2 sparse-checkout set BaseTools/Source/C MdePkg/Include
+          make -C /tmp/edk2/BaseTools/Source/C Common
+          make -C /tmp/edk2/BaseTools/Source/C TianoCompress
           TC="$(find /tmp/edk2 -type f -name TianoCompress -perm -u+x | head -n 1)"
           echo "Found TianoCompress at: $TC"
           ls -la "$TC"
