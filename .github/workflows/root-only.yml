@@ -1,0 +1,158 @@
+name: root-only-build
+permissions:
+  contents: write
+concurrency:
+  group: root-only-build
+  cancel-in-progress: false
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'macOS arm64 runner label'
+        required: true
+        default: 'macos-15'
+        type: string
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  build-root:
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+      - name: Checkout pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+      - name: Install minimal tools
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw zstd python@3.13
+          PYBIN="$(brew --prefix python@3.13)/bin"
+          echo "$PYBIN" >> "$GITHUB_PATH"
+          export PATH="$PYBIN:$PATH"
+          python3 -c 'import sys, tomllib; print(sys.version)'
+          which hdiutil aea openssl zstd ipsw
+          df -h
+      - name: Build and verify userdata-root.img hash tables
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_PAGE_SIZE: '16384'
+          UNIXNU_GPU_BACKEND: native
+          SHENG_RAM_GB: '12'
+          UNIXNU_FIRMWARE_DEFINES: SHENG_RAM_GB=12
+          IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, struct, subprocess, sys, uuid
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          device_dir = str(Path('../device').resolve())
+          ipsw_url = os.environ['IPSW_URL']
+          cli = cli_parser().parse_args(['build', 'userdata', '-D', device_dir, '--os', 'macos-27', '--ipsw', ipsw_url])
+          ctx = Context(cli)
+          pol_root = Path(device_dir) / 'scripts' / 'policies' / 'macos-27.3-26C5035r'
+          source = Ipsw(ctx)
+          win_map = {w['name']: w for w in ctx.board['userdata']['windows']}
+          tbl_dir = Path('../vroot_tables').resolve()
+          tbl_dir.mkdir(parents=True, exist_ok=True)
+
+          objects = []
+          proof = {}
+          for name in ('OS', 'SystemOS', 'App'):
+              hdr_bin = (pol_root / name / 'manifest.header.bin').read_bytes()
+              ref_j = json.loads((pol_root / name / 'verification.json').read_text())
+              exp_img_bytes = struct.unpack_from('<Q', hdr_bin, 24)[0]
+              exp_blocks = struct.unpack_from('<Q', hdr_bin, 32)[0]
+              exp_img_sha = hdr_bin[56:88].hex()
+              exp_tbl_sha = hdr_bin[88:120].hex()
+              exp_vol = str(uuid.UUID(bytes=hdr_bin[40:56])).upper()
+
+              w = win_map[name]
+              dmg = source.disk_image(w['component'])
+              size = image_size(dmg)
+              print(f'{name}: raw size={size} expected={exp_img_bytes}', flush=True)
+              assert size == exp_img_bytes == ref_j['image_bytes'], f'{name} size mismatch'
+
+              h_img = hashlib.sha256()
+              h_tbl = hashlib.sha256()
+              tbl_path = tbl_dir / f'{name}.vroot'
+              cnt = 0
+              with tbl_path.open('wb') as tf:
+                  for data in disk_blocks(dmg, size):
+                      assert len(data) % 4096 == 0, f'unaligned chunk {len(data)}'
+                      mv = memoryview(data)
+                      for off in range(0, len(data), 4096):
+                          d = hashlib.sha256(mv[off:off+4096]).digest()
+                          h_tbl.update(d)
+                          tf.write(d)
+                          cnt += 1
+                      h_img.update(data)
+              assert cnt == exp_blocks, f'{name} block count mismatch {cnt} vs {exp_blocks}'
+              got_img, got_tbl = h_img.hexdigest(), h_tbl.hexdigest()
+              print(f'{name}: image_sha256={got_img} table_sha256={got_tbl}', flush=True)
+              assert got_img == exp_img_sha == ref_j['image_sha256'], f'{name} image sha mismatch'
+              assert got_tbl == exp_tbl_sha, f'{name} table sha mismatch vs signed header!'
+              objects += ['--object', f'{name}.vroot={tbl_path}']
+              proof[name] = {'image_sha256': got_img, 'table_sha256': got_tbl, 'volume_uuid': exp_vol, 'image_bytes': size, 'blocks': cnt}
+
+          (tbl_dir / 'proof.json').write_text(json.dumps(proof, indent=2) + '\n')
+          cmd = [sys.executable, './unixnu', 'build', 'userdata', '-D', device_dir, '--os', 'macos-27', '--ipsw', ipsw_url, *objects]
+          subprocess.run(cmd, cwd='.', check=True)
+
+          out_dir = ctx.work / 'userdata'
+          img = out_dir / 'userdata-root.img'
+          assert img.is_file(), 'missing userdata-root.img'
+          rep = json.loads((out_dir / 'userdata-root.json').read_text())
+          print('userdata-root.json:', json.dumps(rep)[:2000], flush=True)
+          size_gib = img.stat().st_size / (1024**3)
+          print(f'Built {img} size={size_gib:.2f} GiB', flush=True)
+          assert 16.0 <= size_gib <= 35.0, f'unexpected root image size {size_gib}'
+          PY
+      - name: Package root image into split zstd volumes
+        run: |
+          set -euo pipefail
+          REL="root-release"
+          rm -rf "$REL"
+          mkdir -p "$REL"
+          IMG="$(python3 - <<'PY'
+          import glob, os
+          hits = glob.glob('UniXNU/out/sheng/macos-27.3-26C5035r/*/userdata/userdata-root.img')
+          assert len(hits) == 1, hits
+          print(os.path.abspath(hits[0]))
+          PY
+          )"
+          echo "Root image: $IMG"
+          (cd "$(dirname "$IMG")" && shasum -a 256 userdata-root.img > "$GITHUB_WORKSPACE/$REL/userdata-root.img.sha256")
+          cp vroot_tables/proof.json "$REL/proof.json"
+          # Free IPSW download/decryption cache so compression has plenty of headroom
+          rm -rf UniXNU/out/ipsw
+          df -h
+          cd "$(dirname "$IMG")"
+          zstd -T0 -3 -c userdata-root.img | split -b 1400m - "$OLDPWD/$REL/userdata-root.img.zst.part-"
+          cd "$OLDPWD"
+          ls -lh "$REL"
+          cat "$REL/userdata-root.img.sha256"
+          df -h
+      - name: Publish to Release dual-root-only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: dual-root-only
+        run: |
+          set -euo pipefail
+          gh release delete "$REL_TAG" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$REL_TAG" --title "sheng userdata-root.img (macos-15 root-only build, paired with existing boot-12gb.img)" \
+            --notes "Root image built from OS/SystemOS/App IPSW windows with .vroot hash tables verified against signed policy headers (VROOTKEY sha256 896b32469a0214eae0b6384e100a6f9734503dce6816371988d02f2690dfe4fd). Independent of data_size_gib." \
+            --target "${{ github.sha }}"
+          gh release upload "$REL_TAG" root-release/* --clobber
