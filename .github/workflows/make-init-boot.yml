@@ -19,10 +19,11 @@ jobs:
           set -euo pipefail
           sudo apt-get update -y && sudo apt-get install -y mtools build-essential
           git clone --depth 1 https://github.com/tianocore/edk2-BaseTools.git /tmp/edk2-basetools
-          make -C /tmp/edk2-basetools/Source/C -j"$(nproc)" TianoCompress || make -C /tmp/edk2-basetools/Source/C -j"$(nproc)"
-          ls -la /tmp/edk2-basetools/Source/C/bin/TianoCompress
-          echo "/tmp/edk2-basetools/Source/C/bin" >> "$GITHUB_PATH"
-          export PATH="/tmp/edk2-basetools/Source/C/bin:$PATH"
+          make -C /tmp/edk2-basetools/edk2basetools -j"$(nproc)" TianoCompress || make -C /tmp/edk2-basetools/edk2basetools -j"$(nproc)"
+          TC="$(find /tmp/edk2-basetools -type f -name TianoCompress | head -n 1)"
+          echo "Found TianoCompress at: $TC"
+          sudo cp "$TC" /usr/local/bin/TianoCompress
+          sudo chmod +x /usr/local/bin/TianoCompress
           which TianoCompress
       - name: Build boot-init.img with auto Data-reset default entry
         env:
