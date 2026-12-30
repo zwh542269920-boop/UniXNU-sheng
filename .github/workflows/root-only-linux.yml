@@ -185,11 +185,17 @@ jobs:
       - name: Publish to Release dual-root-only
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           REL_TAG: dual-root-only
         run: |
           set -euo pipefail
-          gh release delete "$REL_TAG" -y --cleanup-tag 2>/dev/null || true
-          gh release create "$REL_TAG" --title "sheng userdata-root.img (ubuntu-linux build, paired with existing boot-12gb.img)" \
-            --notes "Root image built from OS/SystemOS/App IPSW windows with .vroot tables verified against signed policy headers (VROOTKEY sha256 896b32469a0214eae0b6384e100a6f9734503dce6816371988d02f2690dfe4fd). Independent of data_size_gib." \
-            --target "${{ github.sha }}"
-          gh release upload "$REL_TAG" root-release/* --clobber
+          gh release create "$REL_TAG" --title "sheng userdata-root.img (ubuntu-linux build, paired with existing boot-12gb.img)" --target "${{ github.sha }}" || true
+          for f in root-release/*; do
+            ok=0
+            for att in 1 2 3 4; do
+              if gh release upload "$REL_TAG" "$f" --clobber; then ok=1; break; fi
+              echo "upload retry $att for $f"; sleep 10
+            done
+            [ "$ok" = 1 ]
+          done
+          ls -lh root-release
