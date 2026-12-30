@@ -1,0 +1,18 @@
+name: runner-probe
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: ['ubuntu-latest', 'macos-13', 'macos-14', 'macos-15']
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          uname -a
+          sw_vers || true
+          ls -la /usr/bin/aea /usr/bin/hdiutil 2>/dev/null || true
+          df -h /
