@@ -1,0 +1,174 @@
+name: make-init-boot
+permissions:
+  contents: write
+on:
+  workflow_dispatch:
+jobs:
+  build-init-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout UniXNU scripts
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+      - name: Install mtools and build TianoCompress
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y && sudo apt-get install -y mtools build-essential
+          git clone --depth 1 https://github.com/tianocore/edk2-BaseTools.git /tmp/edk2-basetools
+          make -C /tmp/edk2-basetools/Source/C -j"$(nproc)" TianoCompress || make -C /tmp/edk2-basetools/Source/C -j"$(nproc)"
+          ls -la /tmp/edk2-basetools/Source/C/bin/TianoCompress
+          echo "/tmp/edk2-basetools/Source/C/bin" >> "$GITHUB_PATH"
+          export PATH="/tmp/edk2-basetools/Source/C/bin:$PATH"
+          which TianoCompress
+      - name: Build boot-init.img with auto Data-reset default entry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cd work
+          for att in 1 2 3; do
+            if gh release download dual-init-input --pattern boot-12gb.img --dir . --clobber; then break; fi
+            sleep 5
+          done
+          ls -lh boot-12gb.img
+          python3 - <<'PY'
+          import hashlib, io, os, struct, subprocess, sys, zlib, gzip
+          from pathlib import Path
+          sys.path.insert(0, str(Path('../UniXNU/scripts').resolve()))
+          from unixnu import ramdisk
+
+          b = Path('boot-12gb.img').read_bytes()
+          ks, rs = struct.unpack_from('<II', b, 8)
+          hdr_size = struct.unpack_from('<I', b, 20)[0]
+          page = 4096
+          assert b[:8] == b'ANDROID!', b[:8]
+          kdata = b[page:page+ks]
+          d = zlib.decompressobj(31)
+          raw = d.decompress(kdata)
+          used = len(kdata) - len(d.unused_data)
+          tree = kdata[used:ks]
+          print('orig kernel_size=', ks, 'gz bytes=', used, 'tree bytes=', len(tree), 'tree magic=', tree[:4].hex())
+          assert tree[:4] == b'\xd0\x0d\xfe\xed', 'expected DTB right after gzip'
+          # also handle outer page padding after ks (should not be part of ks)
+          raw_len = len(raw)
+
+          # find UNXNFAT1 data container (not the string constant inside code)
+          needle = b'UNXNFAT1'
+          cands = []
+          s = 0
+          while True:
+              i = raw.find(needle, s)
+              if i < 0: break
+              s = i + 1
+              if i < 1024: continue
+              if i + 24 > len(raw): continue
+              magic, size, chunk, count = struct.unpack_from('<8sQII', raw, i)
+              if chunk == 1048576 and size > 16*1024*1024 and size % 512 == 0 and count == (size + chunk - 1)//chunk:
+                  cands.append((i, size, count))
+          print('UNXNFAT1 candidates:', cands)
+          assert len(cands) == 1, cands
+          off, fat_size, count = cands[0]
+
+          # compute container end: header + count*8 entry table, and max entry offset+size aligned to 8
+          hdr_sz = 24
+          max_end = hdr_sz + count * 8
+          for idx in range(count):
+              eo, es = struct.unpack_from('<II', raw, off + hdr_sz + idx*8)
+              max_end = max(max_end, eo + es)
+          aligned8_end = (max_end + 7) & ~7
+          padded_end = (aligned8_end + 4095) & ~4095
+          assert raw[off+aligned8_end:off+padded_end] == b'\x00' * (padded_end - aligned8_end), 'nonzero padding after container'
+          container = raw[off:off+aligned8_end]
+          tail_after = raw[off+padded_end:]
+          print('container off=', off, 'aligned8 len=', len(container), 'padded end=', padded_end, 'raw len=', raw_len, 'tail after len=', len(tail_after))
+
+          Path('cont_unpacked.img').write_bytes(container)
+          ramdisk.decode('cont_unpacked.img', 'payload_dec.img')
+          p_img = Path('payload_dec.img').read_bytes()
+          ph = hashlib.sha256(p_img).hexdigest()
+          print('decoded payload sha256=', ph, 'size=', len(p_img))
+          assert ph == '5df431d2ad187069dbcc8803cd25ba68c4d7cea7bd388d6bb9b47b8b7161053f', f'payload sha mismatch: {ph}'
+
+          r = subprocess.run(['mtype', '-i', 'payload_dec.img', '::EFI/UniXNU/unixnu.toml'], capture_output=True, text=True, check=True)
+          orig_toml = r.stdout
+          print('=== ORIGINAL unixnu.toml ===')
+          print(orig_toml)
+          Path('orig_unixnu.toml.txt').write_text(orig_toml)
+
+          # Modify default xnu entry args: aks-data-identity=1 -> 2 and append data-reset=1; set timeout=5
+          blocks = orig_toml.split('[[entry]]')
+          assert len(blocks) >= 3
+          new_blocks = [blocks[0]]
+          patched = False
+          for blk in blocks[1:]:
+              if blk.lstrip().startswith('id = "xnu"') and not patched:
+                  lines = blk.splitlines()
+                  out_lines = []
+                  for ln in lines:
+                      if ln.startswith('args = "'):
+                          cur = ln[len('args = "'):-1]
+                          cur = cur.replace('aks-data-identity=1', 'aks-data-identity=2')
+                          if 'data-reset=1' not in cur:
+                              cur = cur + ' data-reset=1'
+                          assert len(cur.encode('utf-8')) <= 990, f'args too long: {len(cur)}'
+                          print('NEW default xnu args len=', len(cur), 'tail=', cur[-120:])
+                          ln = 'args = "' + cur + '"'
+                      out_lines.append(ln)
+                  blk = '\n'.join(out_lines) + '\n'
+                  patched = True
+              new_blocks.append(blk)
+          assert patched
+          new_toml = '[[entry]]'.join(new_blocks)
+          import re
+          new_toml = re.sub(r'(?m)^timeout\s*=\s*\d+', 'timeout = 5', new_toml, count=1)
+          Path('new_unixnu.toml').write_text(new_toml, encoding='utf-8')
+          subprocess.run(['mcopy', '-o', '-i', 'payload_dec.img', 'new_unixnu.toml', '::EFI/UniXNU/unixnu.toml'], check=True)
+
+          # Re-encode FAT into UNXNFAT1 container
+          ramdisk.encode('payload_dec.img', 'new_cont.img')
+          new_c = Path('new_cont.img').read_bytes()
+          pad_c = new_c + b'\x00' * ((-len(new_c)) & 4095)
+          new_combined = raw[:off] + pad_c + tail_after
+
+          # Round-trip verify new container
+          ramdisk.decode(str(Path('new_cont.img').resolve()), str(Path('verify_payload.img').resolve()))
+          r2 = subprocess.run(['mtype', '-i', 'verify_payload.img', '::EFI/UniXNU/unixnu.toml'], capture_output=True, text=True, check=True)
+          assert 'data-reset=1' in r2.stdout and 'aks-data-identity=2' in r2.stdout and 'timeout = 5' in r2.stdout, 'round-trip verify failed'
+          print('Round-trip FAT & unixnu.toml verification PASSED!')
+
+          new_gz = gzip.compress(new_combined, mtime=0)
+          new_kernel = new_gz + tree
+          kernel_padded = new_kernel + b'\x00' * ((-len(new_kernel)) & (page - 1))
+          hdr = bytearray(b[:page])
+          struct.pack_into('<I', hdr, 8, len(new_kernel))
+          # zero ramdisk_size just in case (already 0)
+          struct.pack_into('<I', hdr, 12, 0)
+          out_img = bytes(hdr) + kernel_padded
+          Path('boot-init.img').write_bytes(out_img)
+          sh = hashlib.sha256(out_img).hexdigest()
+          Path('boot-init.img.sha256').write_text(f'{sh}  boot-init.img\n')
+          print('boot-init.img size=', len(out_img), f'({len(out_img)/1048576:.2f} MiB)', 'sha256=', sh)
+          assert len(out_img) <= 192 * 1024 * 1024
+          PY
+          ls -lh boot-init.img
+          cat boot-init.img.sha256
+      - name: Upload boot-init.img to Release
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create dual-init-boot --title "boot-init.img (auto Data init on default xnu entry, one-shot)" --notes "Default xnu entry args include data-reset=1 aks-data-identity=2, timeout=5, no confirm. Use ONCE to initialize Data on unixnu, then flash back clean boot-12gb.img so Data is not reset on later boots." --target "${{ github.sha }}" || true
+          for f in boot-init.img boot-init.img.sha256; do
+            for att in 1 2 3 4; do
+              if gh release upload dual-init-boot "$f" --clobber; then break; fi
+              sleep 8
+            done
+          done
