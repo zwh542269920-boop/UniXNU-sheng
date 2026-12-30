@@ -138,7 +138,53 @@ jobs:
         IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
       run: "python3 - <<'PY'\nimport os, subprocess, sys\nfrom pathlib import Path\nsys.path.insert(0, 'scripts')\nfrom unixnu.cli import parser as cli_parser, prepare\nfrom unixnu.config import Context\nfrom unixnu.ipsw import Ipsw\nfrom unixnu.userdata import disk_blocks, image_size\n\nif not os.environ.get('UNIXNU_LAB_PASSWORD'):\n    os.environ['UNIXNU_LAB_PASSWORD'] = 'password'\n\ndevice_dir = str(Path('../device').resolve())\nipsw_url = os.environ['IPSW_URL']\nargs = cli_parser().parse_args(['build', 'userdata', '-D', device_dir, '--os', 'macos-27', '--ipsw', ipsw_url])\nctx = Context(args)\nprint('ctx.work =', ctx.work)\nprepare(ctx, ['kernel'])\n\nsource = Ipsw(ctx)\npolicies = ctx.work / 'policies'\nwindows = [w for w in ctx.board['userdata']['windows'] if w['name'] in ('OS', 'SystemOS', 'App')]\n\nhashes_ready = all((ctx.tree / 'build' / f'verified-root-{w[\"name\"]}' / 'hashes.bin').is_file() for w in windows)\nif not hashes_ready:\n    win_args = []\n    raws = []\n    for w in windows:\n        name = w['name']\n        image = source.disk_image(w['component'])\n        raw = ctx.work / 'runtime' / f'{name}.raw'\n        size = image_size(image)\n        print(f'Extracting raw disk for {name} ({size/1048576:.1f} MiB)...', flush=True)\n        with raw.open('wb') as output:\n            for block in disk_blocks(image, size):\n                output.write(block)\n        raws.append(raw)\n        volume = ctx.board['root'][name.lower() + '_volume_uuid']\n        win_args += ['--window', f'{name}={raw}:{volume}']\n    try:\n        subprocess.run([sys.executable, 'scripts/make-root-policies.py',\n                        '--tree', str(ctx.tree), '--output', str(policies), *win_args], check=True)\n    finally:\n        for raw in raws:\n            raw.unlink(missing_ok=True)\nelse:\n    print('Reusing existing verified-root hashes.bin files')\n\nobjects = []\nfor w in windows:\n    name = w['name']\n    hb = ctx.tree / 'build' / f'verified-root-{name}' / 'hashes.bin'\n    if hb.is_file():\n        objects += ['--object', f'{name}.vroot={hb}']\nprint('vroot objects:', objects, flush=True)\n\nsubprocess.run(['./unixnu', 'build', 'userdata', '-D', device_dir, '--os', 'macos-27',\n                '--ipsw', ipsw_url, *objects], check=True)\n\nout_img = ctx.work / 'userdata' / 'userdata-root.img'\nout_json = ctx.work / 'userdata' / 'userdata-root.json'\nassert out_img.is_file() and out_json.is_file(), f'missing output: {out_img}'\nsize_gib = out_img.stat().st_size / (1024**3)\nprint(f'Built {out_img} size={size_gib:.2f} GiB')\n# Partition budget: 152.36 GiB total, Data 115 GiB, log reserve 1 GiB -> 36.36 GiB available for root image\nassert size_gib <= 35.0, f'root image {size_gib:.2f} GiB too large for partition budget!'\nPY"
     - name: package images for release
-      run: "set -euo pipefail\nREL=\"dual-release\"\nrm -rf \"$REL\"\nmkdir -p \"$REL\"\nWORK_DIR=\"${{ steps.refs.outputs.work_dir }}\"\ncp \"$WORK_DIR/boot/boot-12gb.img\" \"$REL/boot-12gb.img\"\ncp \"$WORK_DIR/userdata/userdata-root.img\" \"$REL/userdata-root.img\"\ncp \"$WORK_DIR/userdata/userdata-root.json\" \"$REL/userdata-root.json\"\nif [ -f \"$WORK_DIR/runtime/data.dbr\" ]; then\n  cp \"$WORK_DIR/runtime/data.dbr\" \"$REL/installation-data-seed.dbr\"\nfi\ncd \"$REL\"\nshasum -a 256 userdata-root.img > userdata-root.img.sha256\nshasum -a 256 boot-12gb.img > boot-12gb.img.sha256\nzstd -T0 -3 --sparse -f userdata-root.img -o userdata-root.img.zst\nsplit -b 1400m userdata-root.img.zst userdata-root.img.zst.part-\nrm -f userdata-root.img.zst userdata-root.img\nls -lh\n"
+      run: 'set -euo pipefail
+
+        REL="dual-release"
+
+        rm -rf "$REL"
+
+        mkdir -p "$REL"
+
+        WORK_DIR="${{ steps.refs.outputs.work_dir }}"
+
+        # mv (not cp) to avoid a second 16.4 GiB copy on disk; drop large caches after all builds are done
+
+        mv "$WORK_DIR/userdata/userdata-root.img" "$REL/userdata-root.img"
+
+        cp "$WORK_DIR/userdata/userdata-root.json" "$REL/userdata-root.json"
+
+        cp "$WORK_DIR/boot/boot-12gb.img" "$REL/boot-12gb.img"
+
+        df -h
+
+        rm -rf "$HOME/Library/Caches/Homebrew" "$(brew --cache 2>/dev/null || echo /nonexistent)" "$HOME/Library/Developer/Xcode/DerivedData" 2>/dev/null || true
+
+        rm -rf "UniXNU/.cache" "device/.cache" 2>/dev/null || true
+
+        df -h
+
+        cd "$REL"
+
+        shasum -a 256 userdata-root.img > userdata-root.img.sha256
+
+        shasum -a 256 boot-12gb.img > boot-12gb.img.sha256
+
+        zstd -T0 -3 -f userdata-root.img -o userdata-root.img.zst
+
+        rm -f userdata-root.img
+
+        df -h
+
+        split -b 1400m userdata-root.img.zst userdata-root.img.zst.part-
+
+        rm -f userdata-root.img.zst
+
+        ls -lh
+
+        df -h
+
+        '
     - name: publish to GitHub Release
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
