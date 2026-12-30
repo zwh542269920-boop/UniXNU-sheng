@@ -1,0 +1,195 @@
+name: root-only-linux
+permissions:
+  contents: write
+concurrency:
+  group: root-only-linux
+  cancel-in-progress: false
+on:
+  workflow_dispatch:
+jobs:
+  build-root:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+      - name: Checkout pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+      - name: Install Linux ipsw binary and zstd
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/tools_bin"
+          curl -fL --retry 5 -o /tmp/ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C "$GITHUB_WORKSPACE/tools_bin"
+          ls -la "$GITHUB_WORKSPACE/tools_bin"
+          find "$GITHUB_WORKSPACE/tools_bin" -maxdepth 2 -type f -name ipsw -exec chmod +x {} + -exec cp {} /usr/local/bin/ipsw \;
+          which ipsw
+          ipsw version || true
+          python3 -c 'import sys, tomllib; print(sys.version)'
+          which zstd || sudo apt-get update && sudo apt-get install -y zstd
+          zstd --version
+          df -h
+      - name: Build and verify userdata-root.img on Linux
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_PAGE_SIZE: '16384'
+          UNIXNU_GPU_BACKEND: native
+          SHENG_RAM_GB: '12'
+          UNIXNU_FIRMWARE_DEFINES: SHENG_RAM_GB=12
+          IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, struct, subprocess, sys, tempfile, uuid
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          import unixnu.ipsw as ipsw_mod
+          from unixnu.ipsw import Ipsw
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.userdata import disk_blocks, image_size, build as build_userdata
+          from unixnu.util import sha256_file, Error, log
+
+          def linux_decrypt_aea(path):
+              out = path.with_suffix('')
+              record = out.with_suffix(out.suffix + '.json')
+              origin_j = json.loads(path.with_suffix(path.suffix + '.json').read_text())
+              if out.is_file() and record.is_file():
+                  data = json.loads(record.read_text())
+                  if data.get('aea_sha256') == origin_j.get('sha256') and data.get('size') == out.stat().st_size:
+                      return out
+              ipsw_bin = 'ipsw'
+              log(f'linux: fetching AEA key of {path.name}')
+              r = subprocess.run([ipsw_bin, 'fw', 'aea', '--key', str(path)], capture_output=True, text=True, timeout=180)
+              keys = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith('base64:')]
+              if r.returncode or len(keys) != 1:
+                  raise Error(f'key fetch failed: {r.stderr[-400:]}')
+              tmpdir = Path(tempfile.mkdtemp(prefix='aea_dec_'))
+              log(f'linux: pure-Go decrypting {path.name}')
+              r = subprocess.run([ipsw_bin, 'fw', 'aea', str(path), '--key-val', keys[0], '--output', str(tmpdir)],
+                                 capture_output=True, text=True, timeout=3600)
+              if r.returncode:
+                  raise Error(f'ipsw aea decrypt failed: {r.stderr[-600:]}')
+              expected_name = Path(tmpdir) / path.name[:-4]
+              if expected_name.is_file():
+                  got = expected_name
+              else:
+                  files = [p for p in Path(tmpdir).rglob('*') if p.is_file()]
+                  assert len(files) == 1, f'unexpected decrypted outputs: {files}'
+                  got = files[0]
+              partial = out.with_suffix(out.suffix + '.partial')
+              shutil.move(str(got), str(partial))
+              shutil.rmtree(tmpdir, ignore_errors=True)
+              partial.rename(out)
+              record.write_text(json.dumps({'member': origin_j.get('member'), 'aea_sha256': origin_j.get('sha256'),
+                                            'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\n')
+              return out
+
+          ipsw_mod.decrypt_aea = linux_decrypt_aea
+
+          device_dir = str(Path('../device').resolve())
+          ipsw_url = os.environ['IPSW_URL']
+          args = cli_parser().parse_args(['build', 'userdata', '-D', device_dir, '--os', 'macos-27', '--ipsw', ipsw_url])
+          ctx = Context(args)
+          pol_root = Path(device_dir) / 'scripts' / 'policies' / 'macos-27.3-26C5035r'
+          source = Ipsw(ctx)
+          win_map = {w['name']: w for w in ctx.board['userdata']['windows']}
+          tbl_dir = Path('../vroot_tables').resolve()
+          tbl_dir.mkdir(parents=True, exist_ok=True)
+
+          objects = []
+          proof = {}
+          for name in ('OS', 'SystemOS', 'App'):
+              hdr_bin = (pol_root / name / 'manifest.header.bin').read_bytes()
+              ref_j = json.loads((pol_root / name / 'verification.json').read_text())
+              exp_img_bytes = struct.unpack_from('<Q', hdr_bin, 24)[0]
+              exp_blocks = struct.unpack_from('<Q', hdr_bin, 32)[0]
+              exp_img_sha = hdr_bin[56:88].hex()
+              exp_tbl_sha = hdr_bin[88:120].hex()
+              exp_vol = str(uuid.UUID(bytes=hdr_bin[40:56])).upper()
+
+              w = win_map[name]
+              dmg = source.disk_image(w['component'])
+              size = image_size(dmg)
+              print(f'{name}: raw size={size} expected={exp_img_bytes} from {dmg.name}', flush=True)
+              assert size == exp_img_bytes == ref_j['image_bytes'], f'{name} size mismatch'
+
+              h_img = hashlib.sha256()
+              h_tbl = hashlib.sha256()
+              tbl_path = tbl_dir / f'{name}.vroot'
+              cnt = 0
+              with tbl_path.open('wb') as tf:
+                  for data in disk_blocks(dmg, size):
+                      assert len(data) % 4096 == 0, f'unaligned chunk {len(data)}'
+                      mv = memoryview(data)
+                      for off in range(0, len(data), 4096):
+                          d = hashlib.sha256(mv[off:off+4096]).digest()
+                          h_tbl.update(d)
+                          tf.write(d)
+                          cnt += 1
+                      h_img.update(data)
+              assert cnt == exp_blocks, f'{name} block count mismatch {cnt} vs {exp_blocks}'
+              got_img, got_tbl = h_img.hexdigest(), h_tbl.hexdigest()
+              print(f'{name}: image_sha256={got_img} table_sha256={got_tbl}', flush=True)
+              assert got_img == exp_img_sha == ref_j['image_sha256'], f'{name} image sha mismatch'
+              assert got_tbl == exp_tbl_sha, f'{name} table sha mismatch vs signed header!'
+              objects.append((name, tbl_path))
+              proof[name] = {'image_sha256': got_img, 'table_sha256': got_tbl, 'volume_uuid': exp_vol, 'image_bytes': size, 'blocks': cnt}
+
+          # run official build_userdata with --object arguments
+          arg_list = ['build', 'userdata', '-D', device_dir, '--os', 'macos-27', '--ipsw', ipsw_url]
+          for name, p in objects:
+              arg_list += ['--object', f'{name}.vroot={p}']
+          bargs = cli_parser().parse_args(arg_list)
+          bctx = Context(bargs)
+          build_userdata(bctx)
+
+          out_dir = bctx.work / 'userdata'
+          img = out_dir / 'userdata-root.img'
+          assert img.is_file(), 'missing userdata-root.img'
+          rep = json.loads((out_dir / 'userdata-root.json').read_text())
+          print('userdata-root.json:', json.dumps(rep)[:2000], flush=True)
+          size_gib = img.stat().st_size / (1024**3)
+          print(f'Built {img} size={size_gib:.2f} GiB', flush=True)
+          assert 16.0 <= size_gib <= 35.0, f'unexpected root image size {size_gib}'
+          (tbl_dir / 'proof.json').write_text(json.dumps(proof, indent=2) + '\n')
+          PY
+      - name: Package root image into split zstd volumes
+        run: |
+          set -euo pipefail
+          REL="$GITHUB_WORKSPACE/root-release"
+          rm -rf "$REL"
+          mkdir -p "$REL"
+          IMG="$(python3 - <<'PY'
+          import glob, os
+          hits = glob.glob('UniXNU/out/sheng/macos-27.3-26C5035r/*/userdata/userdata-root.img')
+          assert len(hits) == 1, hits
+          print(os.path.abspath(hits[0]))
+          PY
+          )"
+          echo "Root image: $IMG"
+          (cd "$(dirname "$IMG")" && sha256sum userdata-root.img > "$REL/userdata-root.img.sha256")
+          cp vroot_tables/proof.json "$REL/proof.json"
+          rm -rf UniXNU/out/ipsw
+          df -h
+          zstd -T0 -3 -c "$IMG" | split -b 1400m - "$REL/userdata-root.img.zst.part-"
+          ls -lh "$REL"
+          cat "$REL/userdata-root.img.sha256"
+          df -h
+      - name: Publish to Release dual-root-only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: dual-root-only
+        run: |
+          set -euo pipefail
+          gh release delete "$REL_TAG" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$REL_TAG" --title "sheng userdata-root.img (ubuntu-linux build, paired with existing boot-12gb.img)" \
+            --notes "Root image built from OS/SystemOS/App IPSW windows with .vroot tables verified against signed policy headers (VROOTKEY sha256 896b32469a0214eae0b6384e100a6f9734503dce6816371988d02f2690dfe4fd). Independent of data_size_gib." \
+            --target "${{ github.sha }}"
+          gh release upload "$REL_TAG" root-release/* --clobber
