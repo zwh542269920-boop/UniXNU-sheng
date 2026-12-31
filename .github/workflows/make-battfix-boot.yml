@@ -1,0 +1,155 @@
+name: make-battfix-boot
+permissions:
+  contents: write
+on:
+  workflow_dispatch:
+jobs:
+  build-battfix-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout UniXNU scripts
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+      - name: Install mtools and build TianoCompress
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y && sudo apt-get install -y mtools build-essential
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git /tmp/edk2
+          git -C /tmp/edk2 sparse-checkout set BaseTools/Source/C MdePkg/Include
+          make -C /tmp/edk2/BaseTools/Source/C Common
+          make -C /tmp/edk2/BaseTools/Source/C TianoCompress
+          TC="$(find /tmp/edk2 -type f -name TianoCompress -perm -u+x | head -n 1)"
+          echo "Found TianoCompress at: $TC"
+          ls -la "$TC"
+          sudo cp "$TC" /usr/local/bin/TianoCompress
+          sudo chmod +x /usr/local/bin/TianoCompress
+          which TianoCompress
+      - name: Patch OS4 battery property IDs and rebuild boot image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cd work
+          for att in 1 2 3; do
+            if gh release download dual-init-input --pattern boot-12gb.img --dir . --clobber; then break; fi
+            sleep 5
+          done
+          ls -lh boot-12gb.img
+          python3 - <<'PY'
+          import gzip, hashlib, struct, sys, zlib
+          from pathlib import Path
+          sys.path.insert(0, str(Path('../UniXNU/scripts').resolve()))
+          from unixnu import ramdisk
+
+          b = Path('boot-12gb.img').read_bytes()
+          assert hashlib.sha256(b).hexdigest() == 'd4466bda919b4afae0e31f28bdbddbb14cd662b8fc3f66bca876d462ccd9e04f', 'unexpected input boot-12gb.img'
+          ks, rs = struct.unpack_from('<II', b, 8)
+          page = 4096
+          assert b[:8] == b'ANDROID!', b[:8]
+          kdata = b[page:page+ks]
+          d = zlib.decompressobj(31)
+          raw = d.decompress(kdata)
+          used = len(kdata) - len(d.unused_data)
+          tree = kdata[used:ks]
+          assert tree[:4] == b'\xd0\x0d\xfe\xed', 'expected DTB after gzip'
+
+          needle = b'UNXNFAT1'
+          cands = []
+          s = 0
+          while True:
+              i = raw.find(needle, s)
+              if i < 0: break
+              s = i + 1
+              if i < 1024: continue
+              if i + 24 > len(raw): continue
+              magic, size, chunk, count = struct.unpack_from('<8sQII', raw, i)
+              if size > 16*1024*1024 and size % 512 == 0 and count == (size + chunk - 1)//chunk:
+                  cands.append((i, size, count))
+          assert len(cands) == 1, cands
+          off, fat_size, count = cands[0]
+          hdr_sz = 24
+          max_end = hdr_sz + count * 8
+          for idx in range(count):
+              eo, es = struct.unpack_from('<II', raw, off + hdr_sz + idx*8)
+              max_end = max(max_end, eo + es)
+          aligned8 = (max_end + 7) & ~7
+          padded_end = (aligned8 + 4095) & ~4095
+          assert raw[off+aligned8:off+padded_end] == b'\x00' * (padded_end - aligned8), 'nonzero padding'
+          container = raw[off:off+aligned8]
+          tail = raw[off+padded_end:]
+          Path('cont.img').write_bytes(container)
+          ramdisk.decode('cont.img', 'payload_dec.img')
+          pimg = Path('payload_dec.img').read_bytes()
+          assert hashlib.sha256(pimg).hexdigest() == '5df431d2ad187069dbcc8803cd25ba68c4d7cea7bd388d6bb9b47b8b7161053f', 'payload sha mismatch'
+          p = bytearray(pimg)
+
+          entries = [(0x30,0,0),(0x30,2,0),(0x30,4,0),(0x30,7,0),(0x30,9,0),(0x30,13,0),(0x30,15,0),
+                     (0x32,0,0),(0x32,6,0),(0x32,1,0),(0x32,3,0),(0x30,21,0),(0x30,20,0),
+                     (0x50,0x8a,0),(0x50,0x8b,0),(0x50,0xa6,0),(0x50,0xa7,0),
+                     (0x30,18,1),(0x30,17,1),(0x30,16,1),
+                     (0x32,7,0),(0x32,5,0),(0x32,4,0),(0x30,3,0),(0x30,10,0),(0x30,12,0),
+                     (0x50,0x07,0),(0x50,0x33,0),(0x50,0x18,0),(0x50,0x03,1),(0x50,0xa5,1),
+                     (0x50,0x2a,0),(0x50,0x70,0),(0x30,1,1),(0x30,5,1),(0x30,11,1)]
+          table = bytes(x for e in entries for x in e)
+          assert p.count(table) == 1, 'kFields table not unique'
+          t = p.find(table)
+          assert p[t+46] == 0xa6 and p[t+49] == 0xa7 and p[t+91] == 0xa5, 'unexpected table props'
+          p[t+46] = 0xa7   # BmGauge2Remaining: 0xa6 -> 0xa7 (OS4.0.4.0 +1 shift)
+          p[t+49] = 0xa8   # BmGauge2Full:      0xa7 -> 0xa8
+          p[t+91] = 0xa6   # BmSlaveAuthentic:  0xa5 -> 0xa6
+          # SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4 -> 0xe5 (OS4.0.4.0 +1 shift)
+          assert p.count(bytes.fromhex('881cc0d2')) == 1, 'mov x8 0xe4 not unique'
+          m = p.find(bytes.fromhex('881cc0d2'))
+          p[m:m+4] = bytes.fromhex('a81cc0d2')  # mov x8, #0xe500000000
+          ctx = bytes.fromhex('1fc10171e00600541f91037161010054')
+          assert p.count(ctx) == 1, 'cmp 0xe4 context not unique'
+          c = p.find(ctx) + 8
+          assert p[c:c+4] == bytes.fromhex('1f910371')
+          p[c:c+4] = bytes.fromhex('1f950371')  # cmp w8, #0xe5
+          Path('payload_patched.img').write_bytes(bytes(p))
+
+          ramdisk.encode('payload_patched.img', 'new_cont.img')
+          newc = Path('new_cont.img').read_bytes()
+          pad = newc + b'\x00' * ((-len(newc)) & 4095)
+          newraw = raw[:off] + pad + tail
+          ramdisk.decode('new_cont.img', 'verify_payload.img')
+          v = Path('verify_payload.img').read_bytes()
+          assert v[t+46] == 0xa7 and v[t+49] == 0xa8 and v[t+91] == 0xa6, 'verify table patch failed'
+          assert v[m:m+4] == bytes.fromhex('a81cc0d2'), 'verify mov patch failed'
+          assert v[c:c+4] == bytes.fromhex('1f950371'), 'verify cmp patch failed'
+          print('Round-trip verify PASSED: table + mov + cmp patched')
+
+          newgz = gzip.compress(newraw, mtime=0)
+          newkernel = newgz + tree
+          kpad = newkernel + b'\x00' * ((-len(newkernel)) & (page - 1))
+          hdr = bytearray(b[:page])
+          struct.pack_into('<I', hdr, 8, len(newkernel))
+          struct.pack_into('<I', hdr, 12, 0)
+          out = bytes(hdr) + kpad
+          Path('boot-battfix.img').write_bytes(out)
+          sh = hashlib.sha256(out).hexdigest()
+          Path('boot-battfix.img.sha256').write_text(f'{sh}  boot-battfix.img\n')
+          print('boot-battfix.img size=', len(out), 'sha256=', sh)
+          PY
+          ls -lh boot-battfix.img
+          cat boot-battfix.img.sha256
+      - name: Upload boot-battfix.img to Release
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create dual-battfix-boot --title "boot-battfix.img (OS4.0.4.0 battery property ID fix)" --notes "Patched ShengBattmgr for OS4.0.4.0.XNXCNXM: KEYBOARD_PLUGIN 0xe4->0xe5, Gauge2 0xa6/0xa7->0xa7/0xa8, SlaveAuthentic 0xa5->0xa6. Flash to boot_b." --target "${{ github.sha }}" || true
+          for f in boot-battfix.img boot-battfix.img.sha256; do
+            for att in 1 2 3 4; do
+              if gh release upload dual-battfix-boot "$f" --clobber; then break; fi
+              sleep 8
+            done
+          done
